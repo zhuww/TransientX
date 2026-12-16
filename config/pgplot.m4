@@ -6,7 +6,7 @@ AC_DEFUN([BEAR_LIB_PGPLOT],
   AC_MSG_CHECKING([PGPLOT installation])
 
   save_LIBS="$LIBS"
-  LIBS="-lcpgplot -lpgplot $LIBS -lgfortran -lm -lquadmath -lX11"
+  LIBS="-lcpgplot -lpgplot $LIBS -lgfortran -lm -lX11"
 
   AC_TRY_LINK([#include "cpgplot.h"], [cpgopen("");cpgend();],
                   have_pgplot=yes, have_pgplot=no)

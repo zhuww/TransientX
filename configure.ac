@@ -30,7 +30,10 @@ X_LIB_SOFA([echo "library found"], [echo "library not found!"])
 X_LIB_ERFA([echo "library found"], [echo "library not found!"])
 
 AC_OPENMP
-AX_CHECK_X86_FEATURES
+case "$host_cpu" in
+  x86_64|i?86) AX_CHECK_X86_FEATURES ;;
+  *) AC_SUBST([X86_FEATURE_CFLAGS]) ;;
+esac
 
 CFLAGS="$CFLAGS $OPENMP_CFLAGS"
 CXXFLAGS="$CXXFLAGS $OPENMP_CFLAGS"

@@ -333,9 +333,17 @@ int main(int argc, const char *argv[])
 	}
 
 	std::random_device rd{};
-    std::mt19937 gen{rd()};
-	std::normal_distribution<> distribution{0, 1};
-	std::generate(prep.buffer.begin(), prep.buffer.end(), [&distribution, &gen](){return distribution(gen);});
+	unsigned int seed = rd();
+#pragma omp parallel num_threads(num_threads)
+	{
+		std::mt19937 gen{seed + omp_get_thread_num()};
+		std::normal_distribution<> distribution{0, 1};
+#pragma omp for schedule(static)
+		for (long int i=0; i<(long int)prep.buffer.size(); ++i)
+		{
+			prep.buffer[i] = distribution(gen);
+		}
+	}
 
 	for (auto sp=search1.begin(); sp!=search1.end(); ++sp)
 	{

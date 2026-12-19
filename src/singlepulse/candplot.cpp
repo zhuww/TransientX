@@ -5,6 +5,11 @@
  *      Author: ypmen
  */
 
+#include <cstdio>
+#include <cstdlib>
+#include <cerrno>
+#include <cstring>
+#include <iostream>
 #include <fstream>
 #include <sstream>
 #include <iomanip>
@@ -23,12 +28,26 @@ namespace plt = PlotX;
 
 using namespace std;
 
+namespace {
+void publish_stream_file(const string &source, const string &destination)
+{
+	if (std::rename(source.c_str(), destination.c_str()) != 0)
+	{
+		std::cerr << "Failed to publish candidate file " << destination
+			<< ": " << std::strerror(errno) << std::endl;
+		std::exit(1);
+	}
+}
+}
+
 long int CandPlot::num_cand = 0;
 
 CandPlot::CandPlot(){
 	rootname = "J0000-00";
 	id = 0;
 	saveimage = false;
+	stream_mode = false;
+	stream_block_serial = 0;
 }
 
 CandPlot::CandPlot(nlohmann::json &config)
@@ -36,6 +55,8 @@ CandPlot::CandPlot(nlohmann::json &config)
 	rootname = config["rootname"];
 	id = config["plan_id"];
 	saveimage = config["saveimage"];
+	stream_mode = false;
+	stream_block_serial = 0;
 }
 
 CandPlot::~CandPlot(){}
@@ -128,7 +149,9 @@ void CandPlot::plot(const Cluster<double> &cluster, const Boxcar &boxcar, const 
 
 		string src_name = obsinfo["Source_name"];
 
-		string basename = rootname + "_" + s_mjd + "_" + s_ibeam + "_" + s_k + "_" + s_id;
+		string final_basename = rootname + "_" + s_mjd + "_" + s_ibeam + "_" + s_k + "_" + s_id;
+		string temp_basename = rootname + "_streamtmp_" + to_string(stream_block_serial) + "_" + s_ibeam + "_" + s_k + "_" + s_id;
+		string basename = stream_mode ? temp_basename : final_basename;
 		string figname = basename + ".png";
 
 		vector<float> tim, sub;
@@ -430,19 +453,109 @@ void CandPlot::plot(const Cluster<double> &cluster, const Boxcar &boxcar, const 
 		fig.save(figname+"/PNG");
 		if (saveimage) fig.savepx(basename+".px");
 
+		if (stream_mode)
+		{
+			StreamCandidate candidate;
+			candidate.idm = idm;
+			candidate.isamp = isamp;
+			candidate.wn = wn;
+			candidate.snr = snr;
+			candidate.mjd = mjd;
+			candidate.relative_time_s = (-dedisp.offset+boxcar.counter-dedisp.ndump+isamp)*boxcar.tsamp;
+			candidate.smearing_delay_s = RealTime::SubbandDedispersion::dmdelay(boxcar.dms+idm*boxcar.ddm, boxcar.fmax, boxcar.fmin);
+			candidate.boxcar_extent_s = boxcar.maxwn*boxcar.tsamp;
+			candidate.dm = boxcar.dms+idm*boxcar.ddm;
+			candidate.width_ms = wn*boxcar.tsamp*1000;
+			candidate.fl = fl;
+			candidate.fh = fh;
+			candidate.id = id;
+			candidate.fileid = fileid;
+			candidate.fname = fname;
+			candidate.rootname = rootname;
+			candidate.s_mjd = s_mjd;
+			candidate.s_date = s_date;
+			candidate.s_ibeam = s_ibeam;
+			candidate.s_id = s_id;
+			candidate.temp_basename = temp_basename;
+			candidate.px_saved = saveimage;
+			stream_candidates.push_back(candidate);
+		}
+		else
+		{
+			ofstream outfile;
+			outfile.open(rootname + "_" + s_date + "_" + s_ibeam+".cands", ios_base::app); // append instead of overwrite
+
+			outfile<<s_ibeam<<"\t";
+			outfile<<++num_cand<<"\t";
+			outfile<<setprecision(15)<<fixed<<mjd<<"\t";
+			outfile<<setprecision(2)<<fixed<<boxcar.dms+idm*boxcar.ddm<<"\t";
+			outfile<<setprecision(2)<<fixed<<wn*boxcar.tsamp*1000<<"\t";
+			outfile<<setprecision(1)<<fixed<<snr<<"\t";
+			outfile<<setprecision(0)<<fixed<<fl<<"\t";
+			outfile<<setprecision(0)<<fixed<<fh<<"\t";
+			outfile<<basename+".png"<<"\t";
+			outfile<<s_id<<"\t";
+			outfile<<fname<<endl;
+		}
+	}
+}
+
+std::vector<StreamCandidate> CandPlot::take_stream_candidates()
+{
+	std::vector<StreamCandidate> candidates;
+	candidates.swap(stream_candidates);
+	return candidates;
+}
+
+void CandPlot::publish_stream_candidates(std::vector<StreamCandidate> &candidates)
+{
+	std::stable_sort(candidates.begin(), candidates.end(), [](const StreamCandidate &first, const StreamCandidate &second)
+	{
+		if (first.relative_time_s != second.relative_time_s)
+		{
+			return first.relative_time_s < second.relative_time_s;
+		}
+		if (first.snr != second.snr)
+		{
+			return first.snr > second.snr;
+		}
+		return first.idm < second.idm;
+	});
+
+	for (size_t i=0; i<candidates.size(); i++)
+	{
+		StreamCandidate &candidate = candidates[i];
+		stringstream ss_k;
+		ss_k << setw(2) << setfill('0') << i+1;
+		string s_k = ss_k.str();
+		string final_basename = candidate.rootname + "_" + candidate.s_mjd + "_" + candidate.s_ibeam + "_" + s_k + "_" + candidate.s_id;
+
+		publish_stream_file(candidate.temp_basename+".png", final_basename+".png");
+		if (candidate.px_saved)
+			publish_stream_file(candidate.temp_basename+".px", final_basename+".px");
+
 		ofstream outfile;
-		outfile.open(rootname + "_" + s_date + "_" + s_ibeam+".cands", ios_base::app); // append instead of overwrite
-		
-		outfile<<s_ibeam<<"\t";
+		outfile.open(candidate.rootname + "_" + candidate.s_date + "_" + candidate.s_ibeam+".cands", ios_base::app);
+		outfile<<candidate.s_ibeam<<"\t";
 		outfile<<++num_cand<<"\t";
-		outfile<<setprecision(15)<<fixed<<mjd<<"\t";
-		outfile<<setprecision(2)<<fixed<<boxcar.dms+idm*boxcar.ddm<<"\t";
-		outfile<<setprecision(2)<<fixed<<wn*boxcar.tsamp*1000<<"\t";
-		outfile<<setprecision(1)<<fixed<<snr<<"\t";
-		outfile<<setprecision(0)<<fixed<<fl<<"\t";
-		outfile<<setprecision(0)<<fixed<<fh<<"\t";
-		outfile<<basename+".png"<<"\t";
-		outfile<<s_id<<"\t";
-		outfile<<fname<<endl;
+		outfile<<setprecision(15)<<fixed<<candidate.mjd<<"\t";
+		outfile<<setprecision(2)<<fixed<<candidate.dm<<"\t";
+		outfile<<setprecision(2)<<fixed<<candidate.width_ms<<"\t";
+		outfile<<setprecision(1)<<fixed<<candidate.snr<<"\t";
+		outfile<<setprecision(0)<<fixed<<candidate.fl<<"\t";
+		outfile<<setprecision(0)<<fixed<<candidate.fh<<"\t";
+		outfile<<final_basename+".png"<<"\t";
+		outfile<<candidate.s_id<<"\t";
+		outfile<<candidate.fname<<endl;
+	}
+}
+
+void CandPlot::discard_stream_candidates(const std::vector<StreamCandidate> &candidates)
+{
+	for (size_t i=0; i<candidates.size(); i++)
+	{
+		std::remove((candidates[i].temp_basename+".png").c_str());
+		if (candidates[i].px_saved)
+			std::remove((candidates[i].temp_basename+".px").c_str());
 	}
 }

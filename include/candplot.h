@@ -16,6 +16,7 @@
 
 #include "cluster.h"
 #include "subdedispersion.h"
+#include "streamcandidate.h"
 
 class CandPlot
 {
@@ -24,6 +25,9 @@ public:
 	CandPlot(nlohmann::json &config);
 	~CandPlot();
 	void plot(const Cluster<double> &cluster, const Boxcar &boxcar, const RealTime::SubbandDedispersion &dedisp, int id, int fileid, std::string &fname, std::map<std::string, std::string> &obsinfo, bool saveimage=false, bool white=false);
+	std::vector<StreamCandidate> take_stream_candidates();
+	void publish_stream_candidates(std::vector<StreamCandidate> &candidates);
+	void discard_stream_candidates(const std::vector<StreamCandidate> &candidates);
 private:
 	vector<size_t> argsort(const vector<tuple<long int, long int, int, float>> &candlist)
 	{
@@ -38,6 +42,9 @@ public:
 	string rootname;
 	int id;
 	bool saveimage;
+	bool stream_mode;
+	long int stream_block_serial;
+	std::vector<StreamCandidate> stream_candidates;
 
 public:
 	static long int num_cand;

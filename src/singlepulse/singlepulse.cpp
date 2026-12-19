@@ -5,6 +5,7 @@
  *      Author: ypmen
  */
 
+#include <algorithm>
 #include <iostream>
 #include <fstream>
 #include <string.h>
@@ -327,6 +328,72 @@ void SinglePulse::run(DataBuffer<float> &databuffer)
 		}
 	}
 	
+	dedisp.cache();
+	if (savetim)
+		dedisp.rundump(outmean, outstd, outnbits, format);
+}
+
+void SinglePulse::run_stream(DataBuffer<float> &databuffer, long int block_serial, bool stop_active, double stop_time_s)
+{
+	DataBuffer<float> *data = downsample.run(databuffer);
+
+	data = equalize.filter(*data);
+
+	data = baseline.filter(*data);
+
+	data = rfi.run(*data);
+
+	if (!databuffer.isbusy) data->closable = true;
+	dedisp.run(*data, data->nsamples);
+
+	if (boxcar.run(dedisp))
+	{
+		if (!cluster.run(boxcar))
+		{
+			dedisp.cache();
+			if (savetim)
+				dedisp.rundump(outmean, outstd, outnbits, format);
+			return;
+		}
+
+		long int maxwn = boxcar.vwn.back();
+		long int wh = (maxwn-1)/2;
+		long int time_index = boxcar.counter;
+		long int block_start = time_index-dedisp.ndump;
+		long int context_start = dedisp.offset-dedisp.noverlap;
+
+		double lower_time = (block_start-context_start-wh)*boxcar.tsamp;
+		double upper_time = (time_index-context_start-wh)*boxcar.tsamp;
+		lower_time = std::max(0., lower_time);
+		if (stop_active)
+		{
+			upper_time = std::min(upper_time, stop_time_s);
+		}
+
+		vector<tuple<long int, long int, int, float>> kept_candlist;
+		vector<vector<pair<long int, long int>>> kept_candcluster;
+		for (size_t i=0; i<cluster.candlist.size(); i++)
+		{
+			long int idm = get<0>(cluster.candlist[i]);
+			long int isamp = get<1>(cluster.candlist[i]);
+			double candidate_time = (-dedisp.offset+boxcar.counter-dedisp.ndump+isamp)*boxcar.tsamp;
+			if (candidate_time >= lower_time && candidate_time < upper_time && i < cluster.candcluster.size())
+			{
+				kept_candlist.push_back(cluster.candlist[i]);
+				kept_candcluster.push_back(cluster.candcluster[i]);
+			}
+		}
+		cluster.candlist.swap(kept_candlist);
+		cluster.candcluster.swap(kept_candcluster);
+
+		if (!cluster.candlist.empty())
+		{
+			candplot.stream_mode = true;
+			candplot.stream_block_serial = block_serial;
+			candplot.plot(cluster, boxcar, dedisp, id, fileid, fname, obsinfo, saveimage, white);
+		}
+	}
+
 	dedisp.cache();
 	if (savetim)
 		dedisp.rundump(outmean, outstd, outnbits, format);

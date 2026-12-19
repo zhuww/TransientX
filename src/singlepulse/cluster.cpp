@@ -161,20 +161,21 @@ bool Cluster<T>::run(Boxcar &boxcar)
 		}
 	}
 
+	vector<tuple<long int, long int, int, float>> kept_candlist;
+	vector<vector<pair<long int, long int>>> kept_candcluster;
 	for (long int k=0; k<kdtree.ncluster; k++)
 	{
-		tuple<long int, long int, int, float> cand; 
+		tuple<long int, long int, int, float> cand;
 		cand = make_tuple(candleft[cluster_mxS_i[k]][0], candleft[cluster_mxS_i[k]][1], leftwn[cluster_mxS_i[k]], leftS[cluster_mxS_i[k]]);
-		
+
 		if (((!remove_cand_with_maxwidth) || (leftwn[cluster_mxS_i[k]] != boxcar.maxwn)) && candcluster[k].size()>=minpts)
 		{
-			candlist.push_back(cand);
-		}
-		else
-		{
-			candcluster.erase(candcluster.begin()+k);
+			kept_candlist.push_back(cand);
+			kept_candcluster.push_back(candcluster[k]);
 		}
 	}
+	candlist.swap(kept_candlist);
+	candcluster.swap(kept_candcluster);
 
 	return true;
 }

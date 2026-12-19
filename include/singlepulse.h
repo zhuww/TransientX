@@ -35,6 +35,7 @@ public:
 	~SinglePulse();
 	void prepare(DataBuffer<float> &databuffer);
 	void run(DataBuffer<float> &databuffer);
+	void run_stream(DataBuffer<float> &databuffer, long int block_serial, bool stop_active, double stop_time_s);
 public:
 	//components
 	Downsample downsample;

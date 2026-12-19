@@ -15,6 +15,7 @@
 #include <iomanip>
 #include <boost/program_options.hpp>
 #include <random>
+#include <unistd.h>
 
 #include "dedisperse.h"
 #include "psrfits.h"
@@ -26,6 +27,7 @@
 #include "preprocesslite.h"
 #include "psrfitsreader.h"
 #include "filterbankreader.h"
+#include "streaming_filterbank_reader.h"
 #include "logging.h"
 
 using namespace std;
@@ -100,6 +102,14 @@ int main(int argc, const char *argv[])
 			("zero_off", "Apply ZERO_OFF")
 			("cont", "Input files are contiguous")
 			("psrfits", "Input psrfits format data")
+			("stream", "Process one growing filterbank file continuously")
+			("stream-eof-stop", "Finalize at the current end of the growing input file")
+			("finite-reference", "Process one finite filterbank file with the deterministic streaming path")
+			("deterministic-tail", "Alias for --finite-reference")
+			("stream-stop-file", value<string>(), "Stop when this marker file exists")
+			("stream-stop-marker", value<string>(), "Alias for --stream-stop-file")
+			("stream-poll-ms", value<unsigned int>()->default_value(20), "Streaming input polling interval (ms)")
+			("stream-max-rows", value<long int>()->default_value(0), "Maximum complete rows read per poll (0 uses one segment)")
 			("input,f", value<vector<string>>()->multitoken()->composing(), "Input files");
 
 	positional_options_description pos_desc;
@@ -149,6 +159,32 @@ int main(int argc, const char *argv[])
 
 	vector<string> fnames = vm["input"].as<vector<string>>();
 
+	bool finite_reference = vm.count("finite-reference") > 0 || vm.count("deterministic-tail") > 0;
+	bool streaming = vm.count("stream") > 0 || finite_reference;
+	if (streaming)
+	{
+		if (vm.count("psrfits"))
+		{
+			cerr<<"Error: streaming mode supports filterbank input only"<<endl;
+			return -1;
+		}
+		if (vm.count("savetim"))
+		{
+			cerr<<"Error: streaming mode does not support --savetim"<<endl;
+			return -1;
+		}
+		if (jump[0] != 0. || jump[1] != 0.)
+		{
+			cerr<<"Error: streaming mode does not support a nonzero jump"<<endl;
+			return -1;
+		}
+		if (fnames.size() != 1)
+		{
+			cerr<<"Error: streaming mode requires exactly one input file"<<endl;
+			return -1;
+		}
+	}
+
 	bool apply_wts = false;
 	bool apply_scloffs = false;
 	bool apply_zero_off = false;
@@ -161,9 +197,24 @@ int main(int argc, const char *argv[])
 		apply_zero_off = true;
 
 	PSRDataReader * reader;
+	StreamingStopControl stop_control;
+	StreamingFilterbankReader * stream_reader = NULL;
 
 	if (vm.count("psrfits"))
 		reader= new PsrfitsReader;
+	else if (streaming)
+	{
+		stop_control.install_signal_handlers();
+		if (vm.count("stream-stop-file"))
+			stop_control.set_stop_file(vm["stream-stop-file"].as<string>());
+		else if (vm.count("stream-stop-marker"))
+			stop_control.set_stop_file(vm["stream-stop-marker"].as<string>());
+
+		stream_reader = new StreamingFilterbankReader;
+		stream_reader->stop_control = &stop_control;
+		stream_reader->stop_on_eof = vm.count("stream-eof-stop") > 0 || finite_reference;
+		reader = stream_reader;
+	}
 	else
 		reader= new FilterbankReader;
 
@@ -187,6 +238,13 @@ int main(int argc, const char *argv[])
 	reader->apply_zero_off = apply_zero_off;
 	reader->check();
 	reader->read_header();
+
+	if (streaming && !stream_reader->header_ready)
+	{
+		int status = stream_reader->header_error ? 1 : 0;
+		delete reader;
+		return status;
+	}
 
 	long double tstart = reader->start_mjd.to_day();
 
@@ -271,12 +329,17 @@ int main(int argc, const char *argv[])
 	}
 	prep.prepare(databuf);
 
-	long int nstart = jump[0]/tsamp;
-	long int nend = ntotal-jump[1]/tsamp;
+	long int nstart = 0;
+	long int nend = 0;
+	if (!streaming)
+	{
+		nstart = jump[0]/tsamp;
+		nend = ntotal-jump[1]/tsamp;
 
-	reader->skip_start = nstart;
-	reader->skip_end = ntotal - nend;
-	reader->skip_head();
+		reader->skip_start = nstart;
+		reader->skip_end = ntotal - nend;
+		reader->skip_head();
+	}
 
 	stringstream ss_ibeam;
 	if (vm.count("incoherent"))
@@ -306,53 +369,197 @@ int main(int argc, const char *argv[])
 		search1[k].prepare(prep);
 	}
 
+	long int stream_carry_samples = 0;
+	if (streaming)
+	{
+		for (auto sp=search1.begin(); sp!=search1.end(); ++sp)
+		{
+			long int maxwn = sp->boxcar.vwn.back();
+			long int wl = maxwn/2+1;
+			long int wh = (maxwn-1)/2;
+			long int noverlap = sp->dedisp.noverlap;
+			if (wl+wh > noverlap || noverlap > sp->dedisp.ndump)
+			{
+				cerr<<"Error: streaming mode requires wl+wh <= noverlap <= ndump (wl="<<wl
+					<<", wh="<<wh<<", noverlap="<<noverlap<<", ndump="<<sp->dedisp.ndump<<")"<<endl;
+				return -1;
+			}
+			long int td_ratio = ndump/sp->dedisp.ndump;
+			long int raw_carry = noverlap*td_ratio;
+			if (raw_carry > stream_carry_samples)
+				stream_carry_samples = raw_carry;
+		}
+	}
+
 	if (verbose == 1)
 	{
 		cout<<"Maximum width = "<<setprecision(1)<<fixed<<search1[0].maxw*1000<<" (ms)"<<endl;
 	}
 
-	while (!reader->is_end)
+	if (streaming)
 	{
-		long int idxn = reader->get_ifile();
-		long int n = reader->get_ifile_ordered();
+		StreamingBlockEngine engine(ndump, nchans, stream_carry_samples);
+		long int stream_chunk_rows = vm["stream-max-rows"].as<long int>();
+		if (stream_chunk_rows <= 0)
+			stream_chunk_rows = ndump;
+		std::vector<float> chunk((size_t)stream_chunk_rows*(size_t)nchans);
+		std::vector<std::vector<StreamCandidate>> held(search1.size());
+		long int block_serial = 0;
 
-		if (reader->read_data(databuf, ndump) != ndump) break;
+		auto process_block = [&](bool stop_active, double stop_time_s)
+		{
+			databuf.counter += ndump;
+			patch.filter(databuf);
+			prep.run(databuf);
+			for (size_t k=0; k<search1.size(); k++)
+			{
+				prep.isbusy = true;
+				search1[k].fileid = 1;
+				search1[k].fname = fnames[0];
+				search1[k].verbose = verbose;
+				search1[k].run_stream(prep, block_serial, stop_active, stop_time_s);
+			}
+			prep.mask.clear();
 
-		databuf.counter += ndump;
+			std::vector<StreamCandidate> publish_candidates;
+			for (size_t k=0; k<search1.size(); k++)
+			{
+				std::vector<StreamCandidate> current = search1[k].candplot.take_stream_candidates();
+				if (held[k].empty())
+				{
+					held[k] = current;
+					continue;
+				}
+				StreamMergeResult merge = merge_stream_candidates(held[k], current, search1[k].cluster.radius_smearing);
+				search1[k].candplot.discard_stream_candidates(merge.discard);
+				publish_candidates.insert(publish_candidates.end(), merge.publish.begin(), merge.publish.end());
+				held[k] = merge.hold;
+			}
+			if (!publish_candidates.empty())
+				search1[0].candplot.publish_stream_candidates(publish_candidates);
+			block_serial++;
+		};
 
-		patch.filter(databuf);
-		prep.run(databuf);
+		unsigned int poll_us = vm["stream-poll-ms"].as<unsigned int>()*1000;
+		if (poll_us == 0)
+			poll_us = 1000;
+		while (true)
+		{
+			if (stop_control.stop_requested())
+				break;
+
+			size_t rows = stream_reader->read_available(chunk.data(), (size_t)stream_chunk_rows);
+			if (rows == 0)
+			{
+				if (stream_reader->stop_on_eof)
+					break;
+				usleep(poll_us);
+				continue;
+			}
+
+			if (!engine.push(chunk.data(), (long int)rows))
+				break;
+
+			while (engine.has_block())
+			{
+				StreamBlockInfo info;
+				if (!engine.next_block(databuf.buffer.data(), info))
+					break;
+				process_block(false, 0.);
+			}
+		}
+
+		engine.stop();
+		long int stream_real_samples = engine.real_samples();
+		double stream_stop_time_s = (double)stream_real_samples*tsamp;
+		if (stream_real_samples > 0)
+		{
+			while (engine.has_block())
+			{
+				StreamBlockInfo info;
+				if (!engine.next_block(databuf.buffer.data(), info))
+					break;
+				process_block(true, stream_stop_time_s);
+			}
+
+			while (true)
+			{
+				bool reached_end = true;
+				for (size_t k=0; k<search1.size(); k++)
+				{
+					long int maxwn = search1[k].boxcar.vwn.back();
+					long int wh = (maxwn-1)/2;
+					double endpoint = (search1[k].dedisp.counter-(search1[k].dedisp.offset-search1[k].dedisp.noverlap)-wh)*search1[k].boxcar.tsamp;
+					if (endpoint < stream_stop_time_s)
+					{
+						reached_end = false;
+						break;
+					}
+				}
+				if (reached_end)
+					break;
+
+				StreamBlockInfo info;
+				if (!engine.make_drain_block(databuf.buffer.data(), info))
+					break;
+				process_block(true, stream_stop_time_s);
+			}
+		}
+
+		std::vector<StreamCandidate> final_candidates;
+		for (size_t k=0; k<search1.size(); k++)
+		{
+			final_candidates.insert(final_candidates.end(), held[k].begin(), held[k].end());
+			held[k].clear();
+		}
+		if (!final_candidates.empty())
+			search1[0].candplot.publish_stream_candidates(final_candidates);
+	}
+	else
+	{
+		while (!reader->is_end)
+		{
+			long int idxn = reader->get_ifile();
+			long int n = reader->get_ifile_ordered();
+
+			if (reader->read_data(databuf, ndump) != ndump) break;
+
+			databuf.counter += ndump;
+
+			patch.filter(databuf);
+			prep.run(databuf);
+			for (auto sp=search1.begin(); sp!=search1.end(); ++sp)
+			{
+				prep.isbusy = true;
+				(*sp).fileid = idxn+1;
+				(*sp).fname = fnames[n];
+				(*sp).verbose = verbose;
+				(*sp).run(prep);
+			}
+		}
+
+		std::random_device rd{};
+		unsigned int seed = rd();
+#pragma omp parallel num_threads(num_threads)
+		{
+			std::mt19937 gen{seed + omp_get_thread_num()};
+			std::normal_distribution<> distribution{0, 1};
+#pragma omp for schedule(static)
+			for (long int i=0; i<(long int)prep.buffer.size(); ++i)
+			{
+				prep.buffer[i] = distribution(gen);
+			}
+		}
+
 		for (auto sp=search1.begin(); sp!=search1.end(); ++sp)
 		{
-			prep.isbusy = true;
-			(*sp).fileid = idxn+1;
-			(*sp).fname = fnames[n];
-			(*sp).verbose = verbose;
-			(*sp).run(prep);
-		}
-	}
-
-	std::random_device rd{};
-	unsigned int seed = rd();
-#pragma omp parallel num_threads(num_threads)
-	{
-		std::mt19937 gen{seed + omp_get_thread_num()};
-		std::normal_distribution<> distribution{0, 1};
-#pragma omp for schedule(static)
-		for (long int i=0; i<(long int)prep.buffer.size(); ++i)
-		{
-			prep.buffer[i] = distribution(gen);
-		}
-	}
-
-	for (auto sp=search1.begin(); sp!=search1.end(); ++sp)
-	{
-		int nleft = sp->dedisp.offset/sp->dedisp.ndump+1;
-		for (long int k=0; k<nleft; k++)
-		{
-			prep.counter += prep.nsamples;
-			prep.isbusy = true;
-			sp->run(prep);
+			int nleft = sp->dedisp.offset/sp->dedisp.ndump+1;
+			for (long int k=0; k<nleft; k++)
+			{
+				prep.counter += prep.nsamples;
+				prep.isbusy = true;
+				sp->run(prep);
+			}
 		}
 	}
 
